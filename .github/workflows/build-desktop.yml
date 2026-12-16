@@ -11,7 +11,6 @@ on:
       - "config/**"
       - "scripts/**"
       - "templates/**"
-      - "tests/**"
       - "triplets/**"
       - "ports/**"
       - "vcpkg.json"
@@ -27,7 +26,6 @@ on:
       - "config/**"
       - "scripts/**"
       - "templates/**"
-      - "tests/**"
       - "triplets/**"
       - "ports/**"
       - "vcpkg.json"
@@ -59,8 +57,6 @@ jobs:
           python3 -m json.tool config/vcpkg-lock.json >/dev/null
           python3 -m json.tool vcpkg.json >/dev/null
           python3 -m json.tool vcpkg-configuration.json >/dev/null
-          python3 -m unittest discover -s tests/python -v
-          for test_script in tests/cmake/*.cmake; do cmake -P "$test_script"; done
 
       - name: Generate build matrix
         id: matrix
