@@ -31,15 +31,25 @@ on:
       - "vcpkg.json"
       - "vcpkg-configuration.json"
 
+concurrency:
+  # Serialize main and release tags by commit without blocking on unrelated PRs.
+  group: ${{ github.workflow }}-${{ (github.ref == 'refs/heads/main' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))) && github.sha || github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
 jobs:
   prepare-matrix:
+    if: github.event.deleted != true
     name: Prepare SDK Matrix
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
     outputs:
+      source: ${{ steps.select.outputs.source || steps.main.outputs.source }}
       matrix: ${{ steps.matrix.outputs.matrix }}
       sdk_version: ${{ steps.matrix.outputs.sdk_version }}
       vcpkg_commit: ${{ steps.matrix.outputs.vcpkg_commit }}
@@ -62,7 +72,21 @@ jobs:
         id: matrix
         run: python3 scripts/generate-github-matrix.py --github-output "$GITHUB_OUTPUT"
 
+      - name: Check whether this commit was already built and released
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        id: main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release_source.py main
+      - name: Select verified SDK for this tag
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release_source.py select
+
   build-sdk:
+    if: needs.prepare-matrix.outputs.source == ''
     name: ${{ matrix.key }} SDK
     needs: prepare-matrix
     runs-on: ${{ matrix.runner }}
@@ -365,27 +389,63 @@ jobs:
           path: ${{ github.workspace }}/${{ steps.sdk-artifact.outputs.name }}.tar
           archive: false
           if-no-files-found: error
-          retention-days: 14
+          retention-days: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && 30 || 14 }}
+
+  attest-sdk:
+    needs: build-sdk
+    if: github.ref == 'refs/heads/main' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v5
+      - name: Record validated SDK artifact IDs and SHA-256 digests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release_source.py record
+      - uses: actions/attest@v4
+        with:
+          subject-path: sdk-artifacts.json
+          create-storage-record: false
 
   publish-release:
-    name: Publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [prepare-matrix, attest-sdk]
+    if: >-
+      !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+      needs.prepare-matrix.result == 'success' &&
+      ((needs.prepare-matrix.outputs.source != '' && needs.attest-sdk.result == 'skipped') ||
+       (needs.prepare-matrix.outputs.source == '' && needs.attest-sdk.result == 'success'))
     runs-on: ubuntu-latest
-    needs: [prepare-matrix, build-sdk]
-    timeout-minutes: 15
+    timeout-minutes: 30
     permissions:
+      actions: read
+      attestations: read
       contents: write
+    env:
+      SOURCE_RUN: ${{ needs.prepare-matrix.outputs.source || github.run_id }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      - name: Download SDK directories
-        uses: actions/download-artifact@v8
+      - uses: actions/checkout@v5
         with:
-          pattern: ffmpeg-sdk-*.tar
+          persist-credentials: false
+      - name: Verify SDK provenance
+        id: verified
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release_source.py verify
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.SOURCE_RUN }}
+          artifact-ids: ${{ steps.verified.outputs.ids }}
+          digest-mismatch: error
           path: staged-transfer
           merge-multiple: true
 
+      - name: Check downloaded SDK set
+        run: python3 scripts/release_source.py downloaded
       - name: Archive SDKs
         shell: bash
         run: |
@@ -431,7 +491,8 @@ jobs:
           set -euo pipefail
           sdk_version="${{ needs.prepare-matrix.outputs.sdk_version }}"
           release_tag="${GITHUB_REF_NAME}"
+          python3 scripts/release_source.py guard
           gh release create "${release_tag}" release-assets/* \
-            --target "${GITHUB_SHA}" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "FFmpeg SDK v${sdk_version}" \
             --notes "FFmpeg SDK v${sdk_version}."
